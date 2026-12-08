@@ -1,0 +1,11 @@
+.venv/
+.venv-gui/
+models/
+bin/
+mt-server.log
+gui-backend.log
+gui.log
+__pycache__/
+*.pyc
+secrets/
+logs/

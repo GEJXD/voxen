@@ -1,0 +1,8 @@
+# Python 3.12
+qwen-asr[vllm]==0.0.6
+silero-vad
+onnxruntime
+fastapi
+uvicorn[standard]
+httpx
+huggingface_hub[cli]

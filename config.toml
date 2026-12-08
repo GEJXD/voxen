@@ -1,0 +1,25 @@
+# Live speaker-audio subtitle config. CLI flags override these values.
+
+# "default" captures the monitor of the default output sink (system audio).
+# "mic" captures the default microphone. An explicit PipeWire/Pulse source name also works.
+device = "default"
+
+# "auto": Chinese/Cantonese speech -> English subtitles, everything else -> Chinese.
+# Or pin a target: zh, en, ja, ko, fr, de, es, ru, pt, it.
+target = "auto"
+
+# Streaming ASR cadence: a partial transcript every N seconds of speech.
+asr_chunk_sec = 1.0
+asr_gpu_memory = 0.7
+asr_max_model_len = 8192
+asr_model = "models/Qwen3-ASR-1.7B"
+
+# End silence that closes an utterance.
+vad_silence_ms = 800
+max_utt_sec = 24.0
+
+# llama-server running the StreamRevise GGUF.
+mt_url = "http://127.0.0.1:8080"
+
+host = "127.0.0.1"
+port = 8765

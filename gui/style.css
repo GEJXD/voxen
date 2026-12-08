@@ -1,0 +1,131 @@
+.caption-window {
+  background-color: transparent;
+}
+
+.caption-surface {
+  background-color: rgba(5, 7, 12, 0.88);
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.topbar {
+  padding: 7px 10px;
+  min-height: 34px;
+}
+
+.status-dot {
+  font-size: 11px;
+  color: #5d667a;
+}
+
+.dot-live { color: #63e6b0; }
+.dot-talk { color: #7cc4ff; }
+.dot-warn { color: #ffcc66; }
+.dot-error { color: #ff8080; }
+
+.status-label {
+  color: #8d96ab;
+  font-size: 12px;
+}
+
+.direction {
+  color: #8d96ab;
+  font-size: 11px;
+  letter-spacing: 0.05em;
+}
+
+.meter-bar {
+  background-color: #7cc4ff;
+  border-radius: 2px;
+}
+
+.icon-button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #c8d0e0;
+}
+
+.icon-button:hover {
+  background-color: rgba(255, 255, 255, 0.09);
+}
+
+.caption-scroll {
+  background: transparent;
+}
+
+.caption-box {
+  padding: 2px 20px 14px;
+}
+
+.caption-row {
+  padding: 8px 0 8px 12px;
+  border-left: 2px solid transparent;
+}
+
+.caption-row.current {
+  border-left-color: #7cc4ff;
+}
+
+.caption-row.final {
+  opacity: 0.82;
+}
+
+.row-meta {
+  color: rgba(255, 255, 255, 0.36);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+
+.source {
+  color: rgba(255, 255, 255, 0.56);
+  font-size: 15px;
+}
+
+.translation {
+  color: #f4f7ff;
+  font-size: 28px;
+  font-weight: 600;
+}
+
+.translation.waiting {
+  color: rgba(255, 255, 255, 0.25);
+}
+
+.footer {
+  padding: 0 14px 7px;
+  color: rgba(255, 255, 255, 0.30);
+  font-size: 10px;
+}
+
+.error-banner {
+  margin: 0 12px 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  color: #ffb3b3;
+  background-color: rgba(255, 128, 128, 0.10);
+  border: 1px solid rgba(255, 128, 128, 0.22);
+  font-size: 12px;
+}
+
+.empty-title {
+  color: rgba(255, 255, 255, 0.42);
+  font-size: 15px;
+}
+
+.empty-sub {
+  color: rgba(255, 255, 255, 0.22);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+}
+
+.history-text {
+  font-size: 14px;
+}
+
+.tips {
+  color: rgba(255, 255, 255, 0.42);
+  font-size: 12px;
+}
