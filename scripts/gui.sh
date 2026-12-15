@@ -15,16 +15,39 @@ trap cleanup EXIT INT TERM
 if [[ ! -x .venv-gui/bin/python ]]; then
   echo "creating GUI environment ..."
   uv venv --python /usr/bin/python3 --system-site-packages .venv-gui
-  uv pip install --python .venv-gui/bin/python websockets
+  uv pip install --python .venv-gui/bin/python 'websockets>=15'
 fi
 
-if ! curl --noproxy "*" -sf --max-time 2 http://127.0.0.1:8765/api/status >/dev/null 2>&1; then
+# An explicit URL always means attach only, even if it points at localhost.
+remote=${LIVE_SUBTITLE_URL:-}
+for arg in "$@"; do
+  case "$arg" in
+    --url|--url=*|-h|--help) remote=1 ;;
+  esac
+done
+if [[ -n "$remote" ]]; then
+  exec .venv-gui/bin/python -m gui.app "$@"
+fi
+
+LIVE_SUBTITLE_URL=$(.venv-gui/bin/python - <<'PY'
+from pathlib import Path
+from app.config import Config
+path = Path('config.toml')
+cfg = Config.load(path if path.is_file() else None)
+host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(cfg.host, cfg.host)
+if ':' in host:
+    host = f'[{host}]'
+print(f'http://{host}:{cfg.port}')
+PY
+)
+export LIVE_SUBTITLE_URL
+if ! curl --noproxy "*" -sf --max-time 2 "$LIVE_SUBTITLE_URL/api/status" >/dev/null 2>&1; then
   echo "字幕后台未运行，正在启动 ..."
   setsid scripts/run.sh > gui-backend.log 2>&1 &
   BACKEND_PID=$!
   ready=""
   for _ in $(seq 1 240); do
-    if curl --noproxy "*" -sf --max-time 1 http://127.0.0.1:8765/api/status >/dev/null 2>&1; then
+    if curl --noproxy "*" -sf --max-time 1 "$LIVE_SUBTITLE_URL/api/status" >/dev/null 2>&1; then
       ready=1
       break
     fi
@@ -42,7 +65,4 @@ if ! curl --noproxy "*" -sf --max-time 2 http://127.0.0.1:8765/api/status >/dev/
   echo "字幕后台已就绪"
 fi
 
-exec_app() {
-  .venv-gui/bin/python -m gui.app "$@"
-}
-exec_app "$@"
+.venv-gui/bin/python -m gui.app "$@"

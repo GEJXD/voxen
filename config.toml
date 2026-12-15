@@ -5,12 +5,20 @@
 device = "default"
 
 # "auto": Chinese/Cantonese speech -> English subtitles, everything else -> Chinese.
-# Or pin a target: zh, en, ja, ko, fr, de, es, ru, pt, it.
+# Or pin a target; see scripts/run.sh --help for supported languages.
 target = "auto"
 
-# Streaming ASR cadence: a partial transcript every N seconds of speech.
+# Base interval for adaptive ASR, or fixed interval when adaptive_asr is false.
 asr_chunk_sec = 1.0
-asr_gpu_memory = 0.7
+# native: original Qwen encoder; cached: incremental; tensorrt: prebuilt GPU engine.
+adaptive_asr = true
+semantic_split = true
+# Default: budget about 6.4 GiB for the bundled 1.7B model. Uncomment to override.
+# asr_gpu_memory = 0.40
+# Pin a known spoken language (e.g. en, zh, ja) to skip automatic language ID.
+asr_source = "auto"
+# Fewer rollback tokens reduce decoding work but leave less room for corrections.
+asr_rollback = 5
 asr_max_model_len = 8192
 asr_model = "models/Qwen3-ASR-1.7B"
 

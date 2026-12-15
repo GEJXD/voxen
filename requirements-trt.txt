@@ -1,0 +1,3 @@
+--extra-index-url https://pypi.nvidia.com
+tensorrt-cu12-libs==10.13.3.9
+tensorrt-cu12-bindings==10.13.3.9

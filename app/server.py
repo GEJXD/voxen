@@ -7,32 +7,37 @@ import sys
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 from .audio import list_sources
 from .config import Config
 from .pipeline import EventBus, Pipeline
+from .prompts import ASR_SOURCES, TARGETS, target_name_zh
+from .transcript import MAX_ROWS, render_export
 
 STATIC = Path(__file__).parent / "static"
-TARGETS = ("auto", "zh", "en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it")
 
 
 def create_app(cfg: Config, pipeline: Pipeline, bus: EventBus) -> FastAPI:
     session = uuid.uuid4().hex[:8]
+    languages = {key: "自动互译" if key == "auto" else target_name_zh(key) for key in TARGETS}
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         bus.bind(asyncio.get_running_loop())
         pipeline.start()
-        logging.info("capturing %s", pipeline.capture.device)
         try:
             yield
         finally:
             pipeline.stop()
 
-    app = FastAPI(title="Live Subtitle", lifespan=lifespan)
+    app = FastAPI(title="Voxen", lifespan=lifespan)
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     @app.get("/")
     async def index():
@@ -40,31 +45,65 @@ def create_app(cfg: Config, pipeline: Pipeline, bus: EventBus) -> FastAPI:
 
     @app.get("/api/status")
     async def status():
-        return JSONResponse({
-            "state": pipeline.state,
-            "device": pipeline.capture.device,
-            "device_requested": pipeline.capture.requested,
-            "target": pipeline.requested_target(),
-            "speaking": pipeline.speaking,
-            "level": round(pipeline.level, 4),
-            "error": pipeline.last_error,
-            "asr_model": cfg.asr_model,
-            "asr_chunk_sec": cfg.asr_chunk_sec,
-        })
+        return pipeline.status()
+
+    @app.get("/api/history")
+    async def history(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return {"session": session, "rows": bus.transcript.snapshot()}
+
+    @app.get("/api/export/{fmt}")
+    async def export(fmt: str, mode: str = "both"):
+        try:
+            content = render_export(bus.transcript.rows.values(), fmt, mode)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return PlainTextResponse(content, headers={
+            "Content-Disposition": f'attachment; filename="voxen-{session}.{fmt}"',
+            "Cache-Control": "no-store",
+        }, media_type="text/vtt" if fmt == "vtt" else "text/plain")
+
+    @app.post("/api/clear")
+    async def clear(payload: dict = Body(...)):
+        pipeline.clear()
+        return {"ok": True}
+
+    @app.post("/api/pause")
+    def pause(paused: bool = Body(..., embed=True, strict=True)):
+        try:
+            pipeline.set_paused(paused)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"ok": True, "paused": paused}
+
+    @app.get("/api/glossary/{target}")
+    async def glossary(target: str, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        if target not in TARGETS or target == "auto":
+            raise HTTPException(400, "请选择术语对应的目标语言")
+        return pipeline.glossary(target)
+
+    @app.put("/api/glossary/{target}")
+    async def set_glossary(target: str, entries: dict[str, str]):
+        try:
+            pipeline.set_glossary(target, entries)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True, "count": len(entries)}
 
     # Sync endpoints: pactl subprocess calls and capture restarts block for
     # seconds; FastAPI runs them in the threadpool instead of the event loop.
     @app.get("/api/devices")
     def devices():
         return {
-            "devices": list_sources(),
+            "devices": [] if cfg.input_file else list_sources(),
             "active": pipeline.capture.device,
             "requested": pipeline.capture.requested,
         }
 
     @app.post("/api/device")
-    def set_device(payload: dict = Body(...)):
-        device = str(payload.get("device", "")).strip()
+    def set_device(device: str = Body(..., embed=True)):
+        device = device.strip()
         if not device:
             raise HTTPException(status_code=400, detail="device is required")
         try:
@@ -74,8 +113,8 @@ def create_app(cfg: Config, pipeline: Pipeline, bus: EventBus) -> FastAPI:
         return {"ok": True, "device": resolved, "requested": device}
 
     @app.post("/api/target")
-    async def set_target(payload: dict = Body(...)):
-        target = str(payload.get("target", "")).strip()
+    async def set_target(target: str = Body(..., embed=True)):
+        target = target.strip()
         try:
             pipeline.set_target(target)
         except ValueError as exc:
@@ -84,6 +123,10 @@ def create_app(cfg: Config, pipeline: Pipeline, bus: EventBus) -> FastAPI:
 
     @app.websocket("/ws")
     async def ws(websocket: WebSocket):
+        origin = websocket.headers.get("origin")
+        if origin and urlsplit(origin).netloc != websocket.headers.get("host"):
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
         key, queue = bus.subscribe()
 
@@ -101,20 +144,13 @@ def create_app(cfg: Config, pipeline: Pipeline, bus: EventBus) -> FastAPI:
         watcher = asyncio.create_task(watch_disconnect())
         getter: asyncio.Task | None = None
         try:
+            status = pipeline.status()
             await websocket.send_json({
-                "type": "init",
-                "session": session,
-                "device": pipeline.capture.device,
-                "device_requested": pipeline.capture.requested,
-                "target": pipeline.requested_target(),
-                "asr": cfg.asr_model,
-                "chunk_sec": cfg.asr_chunk_sec,
+                "type": "init", "session": session, "languages": languages,
+                "asr": cfg.asr_model, "chunk_sec": cfg.asr_chunk_sec, **status,
+                "rows": bus.transcript.snapshot(), "max_rows": MAX_ROWS,
             })
-            await websocket.send_json({
-                "type": "status",
-                "state": pipeline.state,
-                "error": pipeline.last_error,
-            })
+            await websocket.send_json({"type": "status", **status})
             while not watcher.done():
                 if getter is None:
                     getter = asyncio.create_task(queue.get())
@@ -123,6 +159,9 @@ def create_app(cfg: Config, pipeline: Pipeline, bus: EventBus) -> FastAPI:
                     break
                 event = getter.result()
                 getter = None
+                if event is None:
+                    await websocket.close(code=1013, reason="resync")
+                    return
                 await websocket.send_json(event)
         except (WebSocketDisconnect, RuntimeError):
             pass
@@ -138,8 +177,15 @@ def create_app(cfg: Config, pipeline: Pipeline, bus: EventBus) -> FastAPI:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Live speaker-audio subtitles with Qwen3-ASR + Hy-MT3 StreamRevise")
     p.add_argument("--config", type=Path, help="TOML config file")
-    p.add_argument("--device", help="audio source: default (speaker monitor), mic, or an explicit Pulse source")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--device", help="audio source: default (speaker monitor), mic, or an explicit Pulse source")
+    source.add_argument("--input", help="transcribe a local recording (WAV, FLAC, OGG, etc.) instead of live capture")
     p.add_argument("--target", choices=TARGETS, help="target language; auto swaps zh<->en")
+    p.add_argument("--source", choices=ASR_SOURCES, help="spoken language (auto by default); pin to skip language detection")
+    p.add_argument("--asr-rollback", type=int, help="tokens Qwen can revise per update (default 5, faster 3)")
+    p.add_argument("--asr-backend", choices=("native", "cached", "tensorrt"), help="Qwen audio encoder implementation")
+    p.add_argument("--adaptive-asr", action=argparse.BooleanOptionalAction, help="adapt ASR interval to decode load")
+    p.add_argument("--semantic-split", action=argparse.BooleanOptionalAction, help="finish sentences at confirmed pauses")
     p.add_argument("--asr-model", help="Qwen3-ASR model path or HF repo id")
     p.add_argument("--mt-url", help="llama-server base URL")
     p.add_argument("--chunk-sec", type=float, help="streaming ASR decode chunk in seconds")
@@ -150,6 +196,27 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def config_from_args(args: argparse.Namespace) -> Config:
+    overrides = {
+        "device": args.device,
+        "input_file": "" if args.device else args.input,
+        "target": args.target,
+        "asr_model": args.asr_model,
+        "asr_backend": args.asr_backend,
+        "adaptive_asr": args.adaptive_asr,
+        "semantic_split": args.semantic_split,
+        "asr_source": args.source,
+        "asr_rollback": args.asr_rollback,
+        "mt_url": args.mt_url,
+        "asr_chunk_sec": args.chunk_sec,
+        "asr_gpu_memory": args.gpu_mem,
+        "host": args.host,
+        "port": args.port,
+    }
+    default = Path("config.toml")
+    return Config.load(args.config or (default if default.is_file() else None), overrides)
+
+
 def main() -> None:
     args = build_parser().parse_args()
     logging.basicConfig(
@@ -157,25 +224,15 @@ def main() -> None:
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
-    overrides = {
-        "device": args.device,
-        "target": args.target,
-        "asr_model": args.asr_model,
-        "mt_url": args.mt_url,
-        "asr_chunk_sec": args.chunk_sec,
-        "asr_gpu_memory": args.gpu_mem,
-        "host": args.host,
-        "port": args.port,
-    }
     try:
-        cfg = Config.load(args.config, overrides)
+        cfg = config_from_args(args)
     except (OSError, ValueError) as exc:
         logging.error("invalid configuration: %s", exc)
         sys.exit(2)
 
     bus = EventBus()
-    pipeline = Pipeline(cfg, bus)
     try:
+        pipeline = Pipeline(cfg, bus)
         pipeline.load()
     except Exception as exc:  # noqa: BLE001 - startup should fail with a readable message
         logging.error("startup failed: %s", exc)

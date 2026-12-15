@@ -1,6 +1,7 @@
 .venv/
 .venv-gui/
 models/
+/engines/
 bin/
 mt-server.log
 gui-backend.log

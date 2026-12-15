@@ -1,553 +1,416 @@
 from __future__ import annotations
 
-import time
+from itertools import islice
+
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Adw, Gdk, GLib, Gtk, Pango
+from gi.repository import Adw, GLib, Gtk, Pango
 
-from app.prompts import display_name
+from app.prompts import target_name_zh
+from app.transcript import MAX_ROWS as MAX_HISTORY
+from app.transcript import Transcript
 
 from .history_window import HistoryWindow
 from .settings_window import SettingsWindow
 
 MAX_ROWS = 4
-MAX_HISTORY = 500
-DOT_CLASSES = ("dot-live", "dot-talk", "dot-warn", "dot-error")
 
 
-def target_label(code: str) -> str:
-    if not code:
-        return "自动"
-    return display_name(code)
+def _caption_label(style: str) -> Gtk.Label:
+    label = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True)
+    label.add_css_class(style)
+    return label
 
 
 class CaptionRow(Gtk.Box):
-    def __init__(self, utt_id: int, show_source: bool):
+    def __init__(self):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        self.utt_id = utt_id
-        self._touched = False
-        self.lang_label = ""
         self.add_css_class("caption-row")
-        self.add_css_class("current")
-
-        self.meta = Gtk.Label(xalign=0.0)
+        self.meta = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
         self.meta.add_css_class("row-meta")
-        self.meta.set_ellipsize(Pango.EllipsizeMode.END)
-
-        self.src = Gtk.Label(xalign=0.0)
-        self.src.set_wrap(True)
-        self.src.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.src.add_css_class("source")
-        self.src.set_visible(show_source)
-
-        self.tgt = Gtk.Label(xalign=0.0)
-        self.tgt.set_wrap(True)
-        self.tgt.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.tgt.add_css_class("translation")
-        self.tgt.add_css_class("waiting")
-        self.tgt.set_text("···")
-
+        self.src = _caption_label("source")
+        self.tgt = _caption_label("translation")
         self.append(self.meta)
         self.append(self.src)
         self.append(self.tgt)
 
-    def set_show_source(self, show: bool) -> None:
-        self.src.set_visible(show)
-
-    def set_meta(self, lang_label: str, target_code: str) -> None:
-        if lang_label:
-            self.lang_label = lang_label
-        self.meta.set_text(f"{self.lang_label or '—'}   →   {target_label(target_code)}")
-
-    def set_source(self, text: str) -> None:
-        if text:
-            self.src.set_text(text)
-
-    def set_translation(self, text: str, final: bool = False) -> None:
-        if text:
-            self._touched = True
-            self.tgt.remove_css_class("waiting")
+    def update(self, entry: dict, show_source: bool) -> None:
+        src, tgt = entry.get("src", ""), entry.get("tgt", "")
+        lang = entry.get("lang_label") or "识别中"
+        target = entry.get("target_label") or target_name_zh(entry.get("target", ""))
+        self.meta.set_text(f"{lang}  →  {target}" if target else lang)
+        if self.src.get_text() != src:
+            self.src.set_text(src)
+        failed = entry.get("failed")
+        self.src.set_visible(bool(src and (show_source or failed)))
+        if failed:
+            text = "翻译失败 · 已保留原文"
+        elif tgt:
+            text = tgt
+        else:
+            text = "正在翻译…" if src else "正在识别…"
+        if self.tgt.get_text() != text:
             self.tgt.set_text(text)
-        if final:
-            self.mark_final()
-
-    def mark_final(self) -> None:
-        self.remove_css_class("current")
-        self.add_css_class("final")
-        self.tgt.remove_css_class("waiting")
+        self.tgt.set_selectable(bool(tgt))
+        self.tgt.set_css_classes(["translation", "failed" if failed else "ready" if tgt else "waiting"])
 
 
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app, backend, cfg):
-        super().__init__(application=app, title="Live Subtitle")
-        self.app = app
+        super().__init__(application=app, title="Voxen · 实时字幕")
         self.backend = backend
         self.cfg = cfg
         self.set_default_size(int(cfg.get("width")), int(cfg.get("height")))
-        self.set_size_request(460, 150)
+        self.set_size_request(460, 172)
         self.set_decorated(False)
         self.add_css_class("caption-window")
 
         self._rows: dict[int, CaptionRow] = {}
-        self._history: dict[int, dict] = {}
+        self._transcript = Transcript()
         self._session = ""
-        self._last_lang_label = "—"
         self._target = "auto"
         self.device = ""
         self.device_requested = ""
         self.speaking = False
         self.connected = False
+        self._state = "connecting"
+        self._problem = ""
+        self._switching = False
+        self._pausing = False
         self._settings_window: SettingsWindow | None = None
         self._history_window: HistoryWindow | None = None
-
         self._provider = Gtk.CssProvider()
-        display = Gdk.Display.get_default()
-        if display is not None:
-            Gtk.StyleContext.add_provider_for_display(
-                display, self._provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
-            )
-
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), self._provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1
+        )
         self._build_ui()
         self.apply_appearance()
-        self._install_shortcuts()
+        self._update_status()
         self.connect("close-request", self._on_close)
 
-    # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
         surface = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         surface.add_css_class("caption-surface")
         self.set_content(surface)
-
-        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
-        bar.add_css_class("topbar")
-        self._dot = Gtk.Label(label="●")
-        self._dot.add_css_class("status-dot")
-        self._status = Gtk.Label(label="连接中…")
-        self._status.add_css_class("status-label")
-        bar.append(self._dot)
-        bar.append(self._status)
-
-        self._meter = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        self._meter.set_valign(Gtk.Align.CENTER)
-        self._meter.set_margin_start(4)
-        self._meter_bars = []
-        for _ in range(5):
-            b = Gtk.Box()
-            b.add_css_class("meter-bar")
-            b.set_size_request(3, 3)
-            b.set_valign(Gtk.Align.END)
-            b.set_opacity(0.22)
-            self._meter.append(b)
-            self._meter_bars.append(b)
-        bar.append(self._meter)
-
-        spacer = Gtk.Box()
-        spacer.set_hexpand(True)
-        bar.append(spacer)
-
-        self._direction = Gtk.Label(label="自动")
-        self._direction.add_css_class("direction")
-        bar.append(self._direction)
-
-        mic = self._icon_button(
-            "audio-input-microphone-symbolic",
-            "切换系统声音 / 麦克风",
-            self._toggle_mic,
-        )
-        bar.append(mic)
-        history = self._icon_button(
-            "document-open-recent-symbolic",
-            "字幕历史 (Ctrl+H)",
-            self.show_history,
-        )
-        bar.append(history)
-        settings = self._icon_button(
-            "emblem-system-symbolic",
-            "首选项 (Ctrl+,)",
-            self.open_settings,
-        )
-        bar.append(settings)
-        close = self._icon_button("window-close-symbolic", "关闭", self.close)
-        bar.append(close)
-
-        handle = Gtk.WindowHandle()
-        handle.set_child(bar)
-        surface.append(handle)
-
-        self._error = Gtk.Label(xalign=0.0)
-        self._error.set_wrap(True)
+        self._toasts = Adw.ToastOverlay()
+        surface.append(self._build_bar())
+        self._error = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, selectable=True)
         self._error.add_css_class("error-banner")
-        self._error.set_visible(False)
         surface.append(self._error)
 
-        self._scrolled = Gtk.ScrolledWindow()
-        self._scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self._scrolled.set_vexpand(True)
-        self._scrolled.set_hexpand(True)
-        self._scrolled.add_css_class("caption-scroll")
-
-        self._lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.END, vexpand=True)
         self._lines.add_css_class("caption-box")
-        self._lines.set_valign(Gtk.Align.END)
-        self._lines.set_vexpand(True)
-        self._scrolled.set_child(self._lines)
-
-        overlay = Gtk.Overlay()
-        overlay.set_child(self._scrolled)
-        overlay.set_vexpand(True)
-        self._empty = self._build_empty()
+        viewport = Gtk.Viewport(scroll_to_focus=False, child=self._lines)
+        scrolled = Gtk.ScrolledWindow(child=viewport, vexpand=True, hexpand=True)
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.get_vadjustment().connect("changed", self._queue_scroll)
+        self._empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5,
+                              halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self._empty_icon = Gtk.Image(pixel_size=27)
+        self._empty_icon.add_css_class("empty-icon")
+        self._empty_title = Gtk.Label()
+        self._empty_title.add_css_class("empty-title")
+        self._empty_sub = Gtk.Label(ellipsize=Pango.EllipsizeMode.END)
+        self._empty_sub.add_css_class("empty-sub")
+        self._empty.append(self._empty_icon)
+        self._empty.append(self._empty_title)
+        self._empty.append(self._empty_sub)
+        overlay = Gtk.Overlay(child=scrolled)
         overlay.add_overlay(self._empty)
-        surface.append(overlay)
+        self._toasts.set_child(overlay)
+        surface.append(self._toasts)
 
-        self._footer = Gtk.Label(xalign=0.0)
-        self._footer.add_css_class("footer")
-        self._footer.set_ellipsize(Pango.EllipsizeMode.END)
-        self._footer.set_text("等待音频服务…")
-        surface.append(self._footer)
+        footer = Gtk.Box(spacing=6)
+        footer.add_css_class("caption-footer")
+        self._source_icon = Gtk.Image(pixel_size=13)
+        self._footer = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self._count = Gtk.Label()
+        self._timings = Gtk.Label(ellipsize=Pango.EllipsizeMode.END)
+        self._timings.set_tooltip_text("当前识别间隔和最近一次翻译首次提前推送耗时，不含采集和排队")
+        footer.append(self._source_icon)
+        footer.append(self._footer)
+        footer.append(self._timings)
+        footer.append(self._count)
+        surface.append(footer)
 
-    def _icon_button(self, icon: str, tooltip: str, callback) -> Gtk.Button:
-        button = Gtk.Button.new_from_icon_name(icon)
+    def _build_bar(self) -> Gtk.WindowHandle:
+        bar = Gtk.Box(spacing=5)
+        bar.add_css_class("topbar")
+        meter = Gtk.Box(spacing=2, valign=Gtk.Align.CENTER)
+        self._meter_bars = []
+        for height in (8, 15, 21, 13, 7):
+            segment = Gtk.Box(valign=Gtk.Align.CENTER)
+            segment.add_css_class("meter-bar")
+            segment.set_size_request(3, height)
+            meter.append(segment)
+            self._meter_bars.append(segment)
+        bar.append(meter)
+        brand = Gtk.Label(label="Voxen")
+        brand.add_css_class("wordmark")
+        bar.append(brand)
+        self._status = Gtk.Label()
+        bar.append(self._status)
+        self._direction = Gtk.Label(hexpand=True, xalign=1, ellipsize=Pango.EllipsizeMode.END)
+        self._direction.add_css_class("direction")
+        bar.append(self._direction)
+        self._pause = self._icon_button("media-playback-pause-symbolic", "暂停", self.toggle_pause)
+        self._pause.add_css_class("pause-button")
+        bar.append(self._pause)
+        self._mic = self._icon_button("audio-input-microphone-symbolic", "切换音源", self._toggle_mic)
+        bar.append(self._mic)
+        bar.append(self._icon_button("document-open-recent-symbolic", "字幕历史与导出 (Ctrl+H)", self.show_history))
+        bar.append(self._icon_button("emblem-system-symbolic", "首选项 (Ctrl+,)", self.open_settings))
+        bar.append(self._icon_button("window-close-symbolic", "关闭 (Ctrl+Q)", self.close))
+        return Gtk.WindowHandle(child=bar)
+
+    @staticmethod
+    def _icon_button(icon: str, tooltip: str, callback) -> Gtk.Button:
+        button = Gtk.Button(icon_name=icon, tooltip_text=tooltip)
         button.add_css_class("icon-button")
         button.add_css_class("flat")
-        button.set_tooltip_text(tooltip)
         button.connect("clicked", lambda *_: callback())
         return button
 
-    def _build_empty(self) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
-        box.set_halign(Gtk.Align.CENTER)
-        box.set_valign(Gtk.Align.CENTER)
-        box.set_vexpand(True)
-        box.set_can_target(False)
-        icon = Gtk.Image.new_from_icon_name("audio-volume-high-symbolic")
-        icon.set_pixel_size(44)
-        icon.set_opacity(0.28)
-        title = Gtk.Label(label="播放声音，字幕会出现在这里")
-        title.add_css_class("empty-title")
-        sub = Gtk.Label(label="CAPTURING SYSTEM AUDIO")
-        sub.add_css_class("empty-sub")
-        box.append(icon)
-        box.append(title)
-        box.append(sub)
-        return box
-
-    def _install_shortcuts(self) -> None:
-        controller = Gtk.ShortcutController()
-        for trigger, action in (
-            ("<Control>comma", "app.settings"),
-            ("<Control>h", "app.history"),
-            ("F11", "app.fullscreen"),
-            ("Escape", "app.unfullscreen"),
-        ):
-            shortcut = Gtk.Shortcut(
-                trigger=Gtk.ShortcutTrigger.parse_string(trigger),
-                action=Gtk.NamedAction.new(action),
-            )
-            controller.add_shortcut(shortcut)
-        self.add_controller(controller)
-
-    # ------------------------------------------------------------- appearance
     def apply_appearance(self) -> None:
-        show_source = bool(self.cfg.get("show_source"))
-        for row in self._rows.values():
-            row.set_show_source(show_source)
+        for key, row in self._rows.items():
+            row.update(self._transcript.rows[key], self.cfg.get("show_source"))
         opacity = float(self.cfg.get("opacity"))
         font = int(self.cfg.get("font_size"))
-        source_font = max(12, round(font * 0.53))
+        source_font = max(14, round(font * 0.63))
         css = (
-            f".caption-surface {{ background-color: rgba(5, 7, 12, {opacity:.2f}); }}\n"
-            f".translation {{ font-size: {font}px; }}\n"
-            f".source {{ font-size: {source_font}px; }}\n"
+            f".caption-surface {{ background-color: rgba(13, 20, 26, {opacity:.2f}); }}\n"
+            f".translation.ready {{ font-size: {font}px; }}\n"
+            f".caption-row .source {{ font-size: {source_font}px; }}\n"
         )
         self._provider.load_from_data(css.encode())
 
     def _on_close(self, *_args):
-        self.cfg.update(width=self.get_width(), height=self.get_height())
+        if not self.is_fullscreen() and not self.is_maximized():
+            self.cfg.update(width=self.get_width(), height=self.get_height())
+        Gtk.StyleContext.remove_provider_for_display(self.get_display(), self._provider)
 
     @property
     def target(self) -> str:
         return self._target
 
-    # ----------------------------------------------------------------- status
-    def _set_status(self, text: str, mode: str = "") -> None:
-        self._status.set_text(text)
-        for cls in DOT_CLASSES:
-            self._dot.remove_css_class(cls)
-        if mode:
-            self._dot.add_css_class(f"dot-{mode}")
-
     def set_connected(self, connected: bool) -> None:
-        self.connected = connected
-        if connected:
-            self._error.set_visible(False)
-            self._set_status("识别中" if self.speaking else "监听中", "talk" if self.speaking else "live")
+        # The socket opening does not mean controls are ready. Wait for init.
+        self.connected = False
+        self._state = "connecting" if connected else "offline"
+        self.speaking = self._switching = self._pausing = False
+        self._problem = ""
+        self._update_status()
+
+    def _update_status(self) -> None:
+        state = self._state
+        file_input = self.device_requested == "file"
+        microphone = self.device_requested in ("mic", "microphone", "input") or (
+            self.device_requested not in ("default", "system", "speaker", "sink", "file")
+            and self.device and not self.device.endswith(".monitor")
+        )
+        if state == "offline":
+            status, mode = "重连中", "warn"
+            icon, title, hint = "network-offline", "字幕服务连接中断", "请确认服务已启动，Voxen 会自动重连"
+        elif not self.connected:
+            status, mode = "连接中", "muted"
+            icon, title, hint = "network-transmit-receive", "正在连接字幕服务", self.backend.base_url
+        elif state == "error":
+            status, mode = "出错了", "danger"
+            icon, title = "dialog-warning", "暂时无法生成字幕"
+            hint = "请检查音频文件和服务状态" if file_input else "请检查音源设置或服务状态"
+        elif state == "draining":
+            status, mode = "收尾中", "live"
+            icon, title, hint = "audio-x-generic", "文件已读完", "正在等待最后的识别和翻译结果"
+        elif state == "finished":
+            status, mode = "处理完成", "live"
+            icon, title, hint = "emblem-ok", "文件处理完成", "当前没有字幕记录"
+        elif self._switching:
+            status, mode = "切换中", "warn"
+            icon, title, hint = "audio-card", "正在切换音源", "稍后将继续生成字幕"
+        elif state == "paused":
+            status, mode = "已暂停", "warn"
+            icon, title, hint = "media-playback-pause", "文件已暂停" if file_input else "采集已暂停", "按 Ctrl+P 继续"
         else:
-            self._set_status("未连接 · 重试中", "warn")
-            self._show_error("无法连接字幕服务，请确认后台已启动。")
+            status, mode = "识别中" if self.speaking else "处理中" if file_input else "监听中", "live"
+            if file_input:
+                icon, title, hint = "audio-x-generic", "正在处理音频文件", self.device
+            elif microphone:
+                icon, title, hint = "audio-input-microphone", "请对着麦克风说话", "识别到语音后，这里会显示实时字幕"
+            else:
+                icon, title, hint = "audio-volume-high", "等待系统声音", "播放含有人声的音频或视频，即可开始翻译"
+        self._status.set_text(status)
+        self._status.set_css_classes(["status-label", mode])
+        self._empty_icon.set_from_icon_name(icon + "-symbolic")
+        self._empty_title.set_text(title)
+        self._empty_sub.set_text(hint)
+        self._error.set_visible(bool(self._problem))
+        self._error.set_text(self._problem)
+        self._error.set_tooltip_text(self._problem or None)
+        if state != "running":
+            self._update_meter(0)
+        paused = state == "paused"
+        self._pause.set_icon_name("media-playback-start-symbolic" if paused else "media-playback-pause-symbolic")
+        action = "继续" if paused else "暂停"
+        self._pause.set_tooltip_text(action + ("处理文件" if file_input else "采集音频") + " (Ctrl+P)")
+        self._pause.set_sensitive(self.connected and state in ("running", "paused") and not self._pausing and not self._switching)
+        self._mic.set_sensitive(self.connected and not file_input and not self._switching)
+        self._next_device = "default" if microphone else "mic"
+        self._mic.set_icon_name("audio-volume-high-symbolic" if microphone else "audio-input-microphone-symbolic")
+        self._mic.set_tooltip_text("文件模式下无法切换音源" if file_input else "切换至系统声音" if microphone else "切换至麦克风")
+        self._source_icon.set_from_icon_name("audio-x-generic-symbolic" if file_input else
+                                             "audio-input-microphone-symbolic" if microphone else "audio-volume-high-symbolic")
+        source = "音频文件" if file_input else "麦克风" if microphone else "系统声音"
+        self._footer.set_text(f"{source}   ·   {self.device}" if self.device else self.backend.base_url)
+        self._footer.set_tooltip_text(self._footer.get_text())
+        if self._settings_window:
+            self._settings_window.set_connected(self.connected)
+        if self._history_window:
+            self._history_window.set_connected(self.connected)
 
-    def _show_error(self, message: str) -> None:
-        self._error.set_text(message)
-        self._error.set_visible(True)
+    def _update_meter(self, level: float) -> None:
+        n = min(5, round((level * 40 + 1) ** 0.5)) if level > 0 else 0
+        for i, segment in enumerate(self._meter_bars):
+            segment.set_opacity(1 if i < n else 0.48)
 
-    def _update_direction(self) -> None:
-        self._direction.set_text(f"{self._last_lang_label}  →  {target_label(self._target)}")
-
-    def _update_footer(self) -> None:
-        if not self.device:
-            return
-        req = self.device_requested
-        if req in ("default", "system", "speaker", "sink"):
-            text = f"默认系统声音  ·  {self.device}"
-        elif req in ("mic", "microphone", "input"):
-            text = f"默认麦克风  ·  {self.device}"
-        else:
-            text = self.device
-        self._footer.set_text(text)
-
-    # --------------------------------------------------------------- events
     def handle_event(self, event: dict) -> None:
         kind = event.get("type")
+        if "asr_interval_sec" in event:
+            timing = f"间隔 {event['asr_interval_sec']:g} s"
+            if event.get("mt_first_ms") is not None:
+                timing += f"  ·  首段 {event['mt_first_ms']} ms"
+            if timing != self._timings.get_text():
+                self._timings.set_text(timing)
         if kind == "init":
-            self._handle_init(event)
+            session = event.get("session", "")
+            if "rows" in event or session != self._session:
+                self._transcript.rows = {row["id"]: row for row in event.get("rows", [])[-MAX_HISTORY:]}
+                self._sync_rows()
+                self._refresh_history()
+            self._session = session
+            self.connected = True
+            self._switching = self._pausing = False
+            self._set_target(event.get("target", "auto"))
+            self._set_device(event.get("device_requested", ""), event.get("device", ""))
+            self._handle_status(event)
         elif kind == "status":
-            if event.get("state") == "error":
-                self._set_status("错误", "error")
-                if event.get("error"):
-                    self._show_error(event["error"])
-            elif self.connected:
-                if event.get("state") == "running":
-                    self._error.set_visible(False)
-                self._set_status("识别中" if self.speaking else "监听中", "talk" if self.speaking else "live")
+            self._handle_status(event)
         elif kind == "device":
-            self.device = event.get("device", self.device)
-            self.device_requested = event.get("requested", self.device_requested)
-            self._update_footer()
-            if event.get("pending"):
-                self._set_status("切换音源…", "warn")
-            elif self.connected:
-                self._set_status("识别中" if self.speaking else "监听中", "talk" if self.speaking else "live")
-            if self._settings_window is not None and self._settings_window.get_surface() is not None:
-                self._settings_window.sync_device(self.device_requested, self.device)
+            self._switching = bool(event.get("pending"))
+            self._set_device(event.get("requested", self.device_requested), event.get("device", self.device))
+            self._update_status()
         elif kind == "target":
             self._set_target(event.get("target", "auto"))
         elif kind == "speech":
             self.speaking = bool(event.get("active"))
-            if self.connected:
-                self._set_status("识别中" if self.speaking else "监听中", "talk" if self.speaking else "live")
-        elif kind == "level":
-            self._update_meter(float(event.get("value", 0.0)))
-        elif kind == "start":
-            self._ensure_row(event)
-            self._set_target(event.get("target", self._target))
-            self._last_lang_label = event.get("lang_label") or "—"
-            row = self._rows.get(event.get("id"))
-            if row is not None:
-                row.set_meta(self._last_lang_label, self._target)
-            self._update_direction()
-        elif kind == "asr":
-            row = self._ensure_row(event)
-            if row is not None:
-                self._last_lang_label = event.get("lang_label") or self._last_lang_label
-                self._set_target(event.get("target", self._target))
-                row.set_meta(self._last_lang_label, self._target)
-                row.set_source(event.get("text", ""))
-                if event.get("final"):
-                    row.mark_final()
-                self._update_direction()
-                self._scroll_bottom()
-        elif kind == "mt":
-            row = self._rows.get(event.get("id"))
-            if row is None:
+            self._update_status()
+        elif kind == "level" and self._state == "running":
+            self._update_meter(event.get("value", 0))
+        elif kind in ("start", "asr", "final", "mt", "drop", "clear", "reset"):
+            if not self._transcript.apply(event):
                 return
-            self._set_target(event.get("target", self._target))
-            row.set_meta(row.lang_label, self._target)
-            row.set_translation(event.get("text", ""), bool(event.get("final")))
-            self._update_history_translation(event)
-            self._scroll_bottom()
-        elif kind == "final":
-            row = self._ensure_row(event)
-            if row is not None:
-                if event.get("lang_label"):
-                    self._last_lang_label = event["lang_label"]
-                self._set_target(event.get("target", self._target))
-                row.set_source(event.get("text", ""))
-                row.set_meta(self._last_lang_label, self._target)
-                row.mark_final()
-                self._update_direction()
-            self._update_history_final(event)
-            self._scroll_bottom()
-        elif kind == "drop":
-            self._remove_row(event.get("id"))
-        elif kind == "reset":
-            self._clear_rows()
+            if kind in ("start", "drop", "clear", "reset"):
+                if kind == "start" and self._state == "running" and self._problem:
+                    self._problem = ""
+                    self._update_status()
+                self._sync_rows()
+                self._refresh_history()
+            else:
+                key = event["id"]
+                row = self._transcript.rows[key]
+                if key in self._rows:
+                    self._rows[key].update(row, self.cfg.get("show_source"))
+                if row["final"] and (kind == "final" or event.get("final") or event.get("failed")):
+                    self._refresh_history()
         elif kind == "error":
-            self._set_status("错误", "error")
-            self._show_error(event.get("message", "未知错误"))
+            self._problem = event.get("message", "")
+            self._update_status()
 
-    def _handle_init(self, event: dict) -> None:
-        new_session = event.get("session", "")
-        if new_session and self._session and new_session != self._session:
-            self._clear_rows()
-            self._history.clear()
-            self._refresh_history()
-        if new_session:
-            self._session = new_session
-        self.device = event.get("device", self.device)
-        self.device_requested = event.get("device_requested", self.device_requested or self.device)
-        self._update_footer()
-        self._set_target(event.get("target", "auto"))
-        self.set_connected(True)
+    def _handle_status(self, event: dict) -> None:
+        self._state = event.get("state", "running")
+        self._problem = event.get("error") or ""
+        self.speaking = bool(event.get("speaking"))
+        if self._state == "error":
+            self._switching = False
+        self._update_status()
+
+    def _set_device(self, requested: str, actual: str) -> None:
+        self.device_requested = requested
+        self.device = actual
+        if self._settings_window:
+            self._settings_window.sync_device(requested, actual)
 
     def _set_target(self, target: str) -> None:
-        if not target:
-            target = "auto"
-        changed = target != self._target
-        self._target = target
-        if changed:
-            self._update_direction()
-            if self._settings_window is not None and self._settings_window.get_surface() is not None:
-                self._settings_window.sync_target(target)
+        self._target = target or "auto"
+        name = "自动" if self._target == "auto" else target_name_zh(self._target)
+        self._direction.set_text(f"译入  ·  {name}")
+        if self._settings_window:
+            self._settings_window.sync_target(self._target)
 
-    # ------------------------------------------------------------------ rows
-    def _ensure_row(self, event: dict):
-        utt_id = event.get("id")
-        if utt_id is None:
-            return None
-        row = self._rows.get(utt_id)
-        if row is not None:
-            return row
-        row = CaptionRow(utt_id, bool(self.cfg.get("show_source")))
-        self._rows[utt_id] = row
-        self._lines.append(row)
-        while len(self._rows) > MAX_ROWS:
-            oldest = next(iter(self._rows))
-            old_row = self._rows.pop(oldest)
-            self._lines.remove(old_row)
-        self._empty.set_visible(False)
-        self._scroll_bottom()
-        return row
+    def _sync_rows(self) -> None:
+        visible = list(islice(reversed(self._transcript.rows), MAX_ROWS))
+        for key in list(self._rows):
+            if key not in visible:
+                self._lines.remove(self._rows.pop(key))
+        previous = None
+        for key in reversed(visible):
+            row = self._rows.get(key)
+            if row is None:
+                row = self._rows[key] = CaptionRow()
+                self._lines.insert_child_after(row, previous)
+            elif row.get_prev_sibling() != previous:
+                self._lines.reorder_child_after(row, previous)
+            row.update(self._transcript.rows[key], self.cfg.get("show_source"))
+            row.set_css_classes(["caption-row", "latest" if key == visible[0] else "earlier"])
+            previous = row
+        self._empty.set_visible(not visible)
+        self._count.set_text(f"{len(self._transcript.rows)} 条字幕" if visible else "")
 
-    def _remove_row(self, utt_id) -> None:
-        row = self._rows.pop(utt_id, None)
-        if row is not None:
-            self._lines.remove(row)
-        if not self._rows:
-            self._empty.set_visible(True)
-
-    def _clear_rows(self) -> None:
-        for row in self._rows.values():
-            self._lines.remove(row)
-        self._rows.clear()
-        self._empty.set_visible(True)
-
-    def _scroll_bottom(self) -> None:
-        GLib.idle_add(self._do_scroll_bottom)
-
-    def _do_scroll_bottom(self) -> bool:
-        adj = self._scrolled.get_vadjustment()
-        adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
-        return False
-
-    def _update_meter(self, level: float) -> None:
-        if level <= 0:
-            n = 0
-        else:
-            n = min(5, max(0, round((level * 40 + 1) ** 0.5)))
-        for i, bar in enumerate(self._meter_bars):
-            height = 4 + i * 2 if i < n else 3
-            bar.set_size_request(3, height)
-            bar.set_opacity(1.0 if i < n else 0.22)
-
-    # --------------------------------------------------------------- history
-    def _history_entry(self, utt_id) -> dict:
-        entry = self._history.get(utt_id)
-        if entry is None:
-            entry = {
-                "id": utt_id,
-                "time": time.strftime("%H:%M:%S"),
-                "src": "",
-                "tgt": "",
-                "lang_label": self._last_lang_label,
-                "target_label": target_label(self._target),
-            }
-            self._history[utt_id] = entry
-            while len(self._history) > MAX_HISTORY:
-                self._history.pop(next(iter(self._history)))
-        return entry
-
-    def _update_history_final(self, event: dict) -> None:
-        entry = self._history_entry(event.get("id"))
-        entry["src"] = event.get("text", "")
-        entry["lang_label"] = event.get("lang_label") or self._last_lang_label
-        entry["target_label"] = target_label(event.get("target", self._target))
-        self._refresh_history()
-
-    def _update_history_translation(self, event: dict) -> None:
-        if not event.get("final"):
-            return
-        entry = self._history_entry(event.get("id"))
-        entry["tgt"] = event.get("text", "")
-        entry["target_label"] = event.get("target_label") or target_label(self._target)
-        self._refresh_history()
+    @staticmethod
+    def _queue_scroll(adjustment) -> None:
+        # GtkViewport computes its child offset before emitting “changed”.
+        # Move after allocation, when changing the value triggers a fresh layout.
+        GLib.idle_add(adjustment.set_value, max(0, adjustment.get_upper() - adjustment.get_page_size()))
 
     def _refresh_history(self) -> None:
-        if self._history_window is not None:
-            self._history_window.refresh(list(self._history.values()))
+        if self._history_window:
+            self._history_window.refresh(self._transcript.rows.values())
 
-    # ------------------------------------------------------------- openers
     def open_settings(self) -> None:
-        win = self._settings_window
-        if win is not None and win.get_surface() is None:
-            self._settings_window = None
-            win = None
-        if win is None:
-            win = SettingsWindow(self, self.backend, self.cfg)
-            self._settings_window = win
-            win.connect("close-request", self._on_settings_close)
-            win.connect("destroy", self._on_settings_destroy)
-        win.present()
-
-    def _on_settings_close(self, win) -> bool:
-        if self._settings_window is win:
-            self._settings_window = None
-        return False
-
-    def _on_settings_destroy(self, win) -> None:
-        if self._settings_window is win:
-            self._settings_window = None
+        if self._settings_window is None:
+            self._settings_window = SettingsWindow(self, self.backend, self.cfg)
+            self._settings_window.connect("close-request", lambda *_: setattr(self, "_settings_window", None))
+        self._settings_window.present()
 
     def show_history(self) -> None:
-        win = self._history_window
-        if win is not None and win.get_surface() is None:
-            self._history_window = None
-            win = None
-        if win is None:
-            win = HistoryWindow(self)
-            self._history_window = win
-            win.connect("close-request", self._on_history_close)
-            win.connect("destroy", self._on_history_destroy)
-        win.refresh(list(self._history.values()))
-        win.present()
+        if self._history_window is None:
+            self._history_window = HistoryWindow(self)
+            self._history_window.connect("close-request", lambda *_: setattr(self, "_history_window", None))
+            self._refresh_history()
+        self._history_window.present()
 
-    def _on_history_close(self, win) -> bool:
-        if self._history_window is win:
-            self._history_window = None
-        return False
+    def toggle_pause(self) -> None:
+        if not self._pause.get_sensitive():
+            return
+        self._pausing = True
+        self._pause.set_sensitive(False)
+        self.backend.call_async(self.backend.set_paused, self._state != "paused",
+                                on_success=self._pause_done, on_error=self._command_failed)
 
-    def _on_history_destroy(self, win) -> None:
-        if self._history_window is win:
-            self._history_window = None
+    def _pause_done(self, _result) -> None:
+        self._pausing = False
+        self._update_status()
+
+    def _command_failed(self, exc: Exception) -> None:
+        self._pausing = self._switching = False
+        self._update_status()
+        self._toasts.add_toast(Adw.Toast(title=str(exc), use_markup=False))
 
     def _toggle_mic(self) -> None:
-        actual = self.device or ""
-        if actual.endswith(".monitor"):
-            target = "mic"
-        else:
-            target = "default"
-        self.backend.call_async(
-            self.backend.set_device, target,
-            on_error=lambda exc: self._show_error(str(exc)),
-        )
+        if not self._mic.get_sensitive():
+            return
+        self._switching = True
+        self._update_status()
+        self.backend.call_async(self.backend.set_device, self._next_device, on_error=self._command_failed)

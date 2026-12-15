@@ -35,6 +35,10 @@ _ASR_NAMES = {
     "vietnamese": "vi",
 }
 
+# Qwen3-ASR 0.0.6 accepts English names for forced decoding. Hebrew is
+# recognized by the display parser but isn't a supported forced language.
+ASR_SOURCES = {"auto": None, **{code: name.capitalize() for name, code in _ASR_NAMES.items() if code != "he"}}
+
 _DIALECTS = {
     "anhui", "dongbei", "fujian", "gansu", "guizhou", "hebei", "henan", "hubei",
     "hunan", "jiangxi", "ningxia", "shandong", "shaanxi", "shanxi", "sichuan",
@@ -66,6 +70,8 @@ _TARGET_NAMES_ZH = {
     "fi": "芬兰语",
     "pl": "波兰语",
 }
+
+TARGETS = ("auto", *_TARGET_NAMES_ZH)
 
 _DISPLAY_NAMES = {
     "zh": "中文", "yue": "粤语", "en": "English", "ja": "日本語", "ko": "한국어",
@@ -153,9 +159,15 @@ def render_streaming_prompt(
     is_final: bool,
     history: list[str] | tuple[str, ...] = (),
     previous_translation: str = "",
+    glossary: tuple[tuple[str, str], ...] = (),
 ) -> str:
     target = target_name_zh(target_language)
     bg_parts = [STREAM_INSTRUCTION]
+    if glossary:
+        source = current_source.casefold()
+        matches = [f"{term} → {translation}" for term, translation in glossary if term.casefold() in source]
+        if matches:
+            bg_parts.append("本句术语对照（优先采用）：\n" + "\n".join(matches))
 
     hist_lines = [str(s).strip() for s in history if str(s or "").strip()]
     if hist_lines:

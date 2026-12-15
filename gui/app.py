@@ -10,7 +10,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from .client import Backend
 from .config import GuiConfig
@@ -30,6 +30,7 @@ class LiveSubtitleApp(Adw.Application):
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
+        self.get_style_manager().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
         logging.basicConfig(
             level=logging.INFO,
             format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
@@ -48,6 +49,7 @@ class LiveSubtitleApp(Adw.Application):
         for name, callback, accel in (
             ("settings", lambda *_: self.window and self.window.open_settings(), "<Control>comma"),
             ("history", lambda *_: self.window and self.window.show_history(), "<Control>h"),
+            ("pause", lambda *_: self.window and self.window.toggle_pause(), "<Control>p"),
             ("fullscreen", lambda *_: self._toggle_fullscreen(), "F11"),
             ("unfullscreen", lambda *_: self.window and self.window.unfullscreen(), "Escape"),
             ("quit", lambda *_: self.quit(), "<Control>q"),
@@ -87,9 +89,11 @@ class LiveSubtitleApp(Adw.Application):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Live Subtitle desktop UI")
-    parser.add_argument("--url", default=os.environ.get("LIVE_SUBTITLE_URL", "http://127.0.0.1:8765"))
+    parser = argparse.ArgumentParser(description="Voxen 实时字幕", allow_abbrev=False)
+    parser.add_argument("--url", default=os.environ.get("LIVE_SUBTITLE_URL") or "http://127.0.0.1:8765",
+                        help="连接已有的字幕服务（HTTP / HTTPS 地址）")
     args, _unknown = parser.parse_known_args()
+    GLib.set_application_name("Voxen")
     app = LiveSubtitleApp(args.url)
     app.run([sys.argv[0]])
 

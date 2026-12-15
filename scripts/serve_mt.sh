@@ -16,6 +16,17 @@ if [[ ! -f "$MODEL" ]]; then
   exit 1
 fi
 
+# Match tokens in the previous translation, then let Hy-MT3 verify each draft.
+# No second model. Other llama.cpp versions can opt in explicitly.
+spec=()
+spec_default=1
+if [[ -n "${LLAMA_BIN:-}" || "$NGL" == 0 ]]; then spec_default=0; fi
+case "${MT_SPEC:-$spec_default}" in
+  1) spec=(--spec-type ngram-simple --spec-ngram-simple-size-n 3 --spec-ngram-simple-size-m 12) ;;
+  0) ;;
+  *) echo "MT_SPEC must be 0 or 1" >&2; exit 2 ;;
+esac
+
 export LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$BIN/llama-server" \
   -m "$MODEL" \
@@ -24,5 +35,6 @@ exec "$BIN/llama-server" \
   --port "$PORT" \
   -ngl "$NGL" \
   -np 1 \
+  "${spec[@]}" \
   --jinja \
   --no-webui

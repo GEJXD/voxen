@@ -4,7 +4,30 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-MT_PORT="${MT_PORT:-8080}"
+PY="$ROOT/.venv/bin/python"
+for arg in "$@"; do
+  if [[ "$arg" == --help || "$arg" == -h ]]; then
+    exec "$PY" -m app.server --help
+  fi
+done
+
+# Use one source of truth for the CLI, TOML and llama-server launcher.
+if [[ -n "${MT_PORT:-}" ]]; then
+  set -- --mt-url "http://127.0.0.1:$MT_PORT" "$@"
+fi
+MT_URL=$("$PY" - "$@" <<'PY'
+from app.server import build_parser, config_from_args
+try:
+    print(config_from_args(build_parser().parse_args()).mt_url.rstrip('/'))
+except (OSError, ValueError) as exc:
+    raise SystemExit(f'invalid configuration: {exc}')
+PY
+)
+if [[ "$MT_URL" =~ ^http://(127\.0\.0\.1|localhost):([0-9]+)$ ]]; then
+  export MT_PORT="${BASH_REMATCH[2]}"
+else
+  exec "$PY" -m app.server "$@"
+fi
 MT_PID=""
 cleanup() {
   if [[ -n "$MT_PID" ]]; then
@@ -16,7 +39,7 @@ trap cleanup EXIT INT TERM
 
 if ! curl --noproxy "*" -sf --max-time 2 http://127.0.0.1:$MT_PORT/health >/dev/null 2>&1; then
   echo "starting Hy-MT3 llama-server ..."
-  scripts/serve_mt.sh > mt-server.log 2>&1 &
+  scripts/serve_mt.sh >> mt-server.log 2>&1 &
   MT_PID=$!
   ready=""
   for _ in $(seq 1 120); do
@@ -39,4 +62,4 @@ else
   echo "using existing translation server on :$MT_PORT"
 fi
 
-"$ROOT/.venv/bin/python" -m app.server "$@"
+"$PY" -m app.server "$@"
